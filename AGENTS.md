@@ -1,9 +1,10 @@
 # AGENTS.md
 
 Sublime Text LSP client that manages the [nimlangserver](https://github.com/nim-lang/langserver) binary.
-No build step and no Python dependencies: `plugin.py` runs inside Sublime Text's embedded Python plugin host
+No build step: `plugin.py` runs inside Sublime Text's embedded Python plugin host
 (Python 3.14 on Build 4213+, Python 3.8 on older builds; the legacy Python 3.3 host is disabled) and imports
-`sublime` and `LSP.plugin` from packages that only exist at runtime. Keep the runtime code Python
+`sublime`, `LSP.plugin` and `lsp_utils` from packages that only exist at runtime (`lsp_utils` and
+`sublime_lib` are Package Control libraries declared in `dependencies.json`). Keep the runtime code Python
 3.8-compatible until the package entry in `sublimelsp/repository` requires Build 4213+.
 
 Reference checkouts, if present next to this repo:

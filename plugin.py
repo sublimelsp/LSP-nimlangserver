@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess
-import urllib.request
+from pathlib import Path
 
 import sublime
 from LSP.plugin import ClientConfig
 from LSP.plugin import LspPlugin
 from LSP.plugin import OnPreStartContext
 from LSP.plugin import PluginStartError
+from lsp_utils import InstallDirectory
+from lsp_utils import PlatformAssets
+from lsp_utils import download_and_extract_github_asset
+from lsp_utils import select_platform_asset
 
 VERSION = "1.18.0"
 """
@@ -19,23 +22,17 @@ After changing this tag, go through the server settings again to see
 if any new server settings are added or old ones removed.
 """
 SETTINGS_FILENAME = "LSP-nimlangserver.sublime-settings"
-# https://github.com/nim-lang/langserver/releases/download/v1.10.0/nimlangserver-windows-amd64.zip
-URL = "https://github.com/nim-lang/langserver/releases/download/v{tag}/nimlangserver-{platform}-{arch}.{archive_type}"
-
-
-def arch() -> str:
-    if sublime.arch() == "x64":
-        return "amd64"
-    elif sublime.arch() == "x32":
-        raise RuntimeError("Unsupported architecture: 32-bit is not supported")
-    elif sublime.arch() == "arm64":
-        return "arm64"
-    else:
-        raise RuntimeError("Unknown architecture: " + sublime.arch())
-
-
-def platform() -> str:
-    return "macos" if sublime.platform() == "osx" else sublime.platform()
+REPOSITORY = "nim-lang/langserver"
+ASSETS: PlatformAssets = {
+    "linux-arm64": "nimlangserver-linux-arm64.tar.gz",
+    "linux-x64": "nimlangserver-linux-amd64.tar.gz",
+    "osx-arm64": "nimlangserver-macos-arm64.zip",
+    "osx-x64": "nimlangserver-macos-amd64.zip",
+    # There's no Windows ARM64 build. The x64 one runs emulated.
+    "windows-arm64": "nimlangserver-windows-amd64.zip",
+    "windows-x64": "nimlangserver-windows-amd64.zip",
+}
+BINARY = "nimlangserver.exe" if sublime.platform() == "windows" else "nimlangserver"
 
 
 def set_setting_and_save(key: str, value: str) -> None:
@@ -69,22 +66,9 @@ def set_project_lsp_setting_and_save(window: sublime.Window, config_name: str, k
     window.set_project_data(project_data)
 
 
-def download_server(url: str, file: str) -> None:
-    with urllib.request.urlopen(url) as response, open(file, "wb") as out_file:
-        shutil.copyfileobj(response, out_file)
-
-
-def extract_server(archive_file: str, out_dir: str) -> None:
-    if archive_file.endswith("zip"):
-        import zipfile
-
-        with zipfile.ZipFile(archive_file) as archive:
-            archive.extractall(out_dir)
-    else:
-        import tarfile
-
-        with tarfile.TarFile.open(archive_file) as archive:
-            archive.extractall(out_dir)
+def download_server(path: Path) -> None:
+    asset = select_platform_asset(ASSETS)
+    download_and_extract_github_asset(REPOSITORY, f"v{VERSION}", asset, path, executables=[BINARY])
 
 
 class NimlangserverPlugin(LspPlugin):
@@ -93,6 +77,7 @@ class NimlangserverPlugin(LspPlugin):
         configuration = context.configuration
         if cls.needs_update_or_installation(configuration):
             cls.install_or_update(configuration, context.view.window())
+        cls.remove_legacy_installation()
         binary_setting = cls.binary_setting(configuration)
         if binary_setting:
             path = cls.system_server_path(binary_setting)
@@ -113,11 +98,6 @@ class NimlangserverPlugin(LspPlugin):
         return binary if isinstance(binary, str) else ""
 
     @classmethod
-    def storage_path(cls) -> str:
-        """${storage_path}/LSP-nimlangserver"""
-        return str(cls.plugin_storage_path)
-
-    @classmethod
     def get_server_version(cls, path: str) -> tuple[int, int, int]:
         with subprocess.Popen([path, "-v"], stdout=subprocess.PIPE, shell=os.name == "nt") as process:
             stdout, _ = process.communicate(timeout=5)
@@ -129,12 +109,24 @@ class NimlangserverPlugin(LspPlugin):
                 return (0, 0, 0)
 
     @classmethod
+    def managed_install_dir(cls) -> InstallDirectory:
+        return InstallDirectory(cls.plugin_storage_path, "server", VERSION)
+
+    @classmethod
     def managed_server_path(cls) -> str | None:
-        binary_name = "nimlangserver.exe" if sublime.platform() == "windows" else "nimlangserver"
-        path = os.path.join(cls.storage_path(), binary_name)
-        if os.path.exists(path):
-            return path
-        return None
+        install_dir = cls.managed_install_dir()
+        if not install_dir.is_installed():
+            return None
+        # Installed already, so this only records that the installation is in use.
+        return str(install_dir.install(download_server) / BINARY)
+
+    @classmethod
+    def remove_legacy_installation(cls) -> None:
+        """Remove the server that previous releases extracted directly into the package storage."""
+        try:
+            (cls.plugin_storage_path / BINARY).unlink()
+        except OSError:
+            pass  # Already removed, or still in use (on Windows) and retried on the next start.
 
     @classmethod
     def system_server_path(cls, binary: str) -> str | None:
@@ -154,7 +146,11 @@ class NimlangserverPlugin(LspPlugin):
 
     @classmethod
     def needs_update_or_installation(cls, configuration: ClientConfig) -> bool:
-        path = cls.server_path(configuration)
+        binary_setting = cls.binary_setting(configuration)
+        if not binary_setting:
+            # The managed server is installed into a directory per version.
+            return not cls.managed_install_dir().is_installed()
+        path = cls.system_server_path(binary_setting)
         version_tuple = tuple(int(n) for n in VERSION.split('.'))
         return not path or cls.get_server_version(path) < version_tuple
 
@@ -181,31 +177,7 @@ class NimlangserverPlugin(LspPlugin):
                 set_setting_and_save("binary", "")
             # Use the downloaded server for this start already.
             configuration.root_settings["binary"] = ""
-        try:
-            if os.path.isdir(cls.storage_path()):
-                shutil.rmtree(cls.storage_path())
-            os.makedirs(cls.storage_path(), exist_ok=True)
-
-            archive_type = "tar.gz" if sublime.platform() == "linux" else "zip"
-            archive_file = os.path.join(cls.storage_path(), "nimlangserver." + archive_type)
-            url = URL.format(tag=VERSION, arch=arch(), platform=platform(), archive_type=archive_type)
-
-            sublime.status_message(cls.name + ": Downloading server...")
-            download_server(url, archive_file)
-
-            sublime.status_message(cls.name + ": Extracting server...")
-            extract_server(archive_file, cls.storage_path())
-
-            os.remove(archive_file)
-
-            path = cls.managed_server_path()
-            if not path:
-                raise ValueError("installation failed.")
-            st = os.stat(path)
-            os.chmod(path, st.st_mode | stat.S_IEXEC)
-        except BaseException:
-            shutil.rmtree(cls.storage_path(), ignore_errors=True)
-            raise
+        cls.managed_install_dir().install(download_server)
 
 
 def plugin_loaded() -> None:
